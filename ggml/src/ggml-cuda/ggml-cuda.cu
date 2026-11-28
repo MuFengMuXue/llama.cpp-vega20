@@ -2291,7 +2291,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cuda_repack_mul_mat_should_fire(src0)) {
         ggml_cuda_mul_mat_repacked(ctx, src0, src1, dst);
-        return;
+        return false;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -2405,7 +2405,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_repack_mul_mat_should_fire(src0)) {
         ggml_cuda_mul_mat_id_repacked(ctx, src0, src1, ids, dst);
-        return;
+        return false;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS
