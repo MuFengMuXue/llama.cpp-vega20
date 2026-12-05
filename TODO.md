@@ -298,6 +298,35 @@ still hangs. Next suspects: `ggml_cuda_ar_pipeline_init` changes the current
 device and does not restore it, and it creates its own streams, events and pinned
 staging; check the device restore before anything else. Reverted meanwhile.
 
+Update 2026-12-05, on the same pair after the BIOS P2P fix:
+
+- decode with `GGML_CUDA_ALLREDUCE=internal GGML_CUDA_AR_BF16_THRESHOLD=0` is now
+  102.1 t/s against 82.3 for NCCL + P2P, so the small-message gap grew to +24%.
+  Prefill is unchanged at 2528 against 3042 (-17%).
+- Also more accurate: `GGML_CUDA_AR_BF16_THRESHOLD=0` keeps F32 at every size,
+  while NCCL converts to BF16 above 32768 elements. PPL at c=64 is 2.6735 for
+  internal F32 against 2.7099 for NCCL, and the 9B agrees (3.0894 both, where the
+  messages stay below the NCCL BF16 gate).
+
+How mx-llama does the same dispatch without hanging, worth copying:
+
+- `ggml-cuda.cu` keeps the custom context and the NCCL comm in the same comm
+  context, and dispatches per call with the same gate upstream already uses for
+  the NCCL F32 choice: `ne < 32768` at 2 ranks, `< 131072` at 3, `< 262144` at 4
+  or more. Above the gate it returns false and NCCL runs.
+- Its staging is `hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)` on each
+  card, so the mailbox is GPU memory reached by peer writes, not pinned host
+  memory polled over PCIe. That is the likely reason the two paths coexist there
+  and hang here, since our pipeline spins on a host flag.
+- Its fast path needs `HSA_FORCE_FINE_GRAIN_PCIE=1`; without it `broadcast_ok` is
+  false and every call falls back to NCCL. Measured on our 35B at tg128: 74.1
+  without the variable, 98.0 with it. Compare against our internal at 102.1, so
+  host staging is not the slower option here, but it is the fragile one.
+- At 2 ranks mx-llama never uses its two-shot kernel (the source says two-shot
+  moves the same bytes there and adds a phase); the broadcast kernel does the
+  work at every size. The "two-shot for decode" claim in its docs applies to 4,
+  5, 8 and 10 rank groups.
+
 Upstream is extending this path (PR #32195, 4-way internal allreduce, open).
 
 ### 2. Convert the canonical paths to the quantization cache
@@ -476,6 +505,11 @@ same 8x `sdot4`, so none of its advantage is in the dot product.
   own decode profile is pure `ncclDevKernel_Generic_4`: 20,642 calls and 922 ms
   against our 20,640 and 897 ms, so both trees pay the same allreduce cost.
   The lever is fewer calls per token, not a different kernel.
+- Ranking mx-llama's decode without `HSA_FORCE_FINE_GRAIN_PCIE=1`: the variable
+  is what sets `broadcast_ok`, so without it every call takes the NCCL fallback.
+  Same fork and model, tg128 74.1 without it and 98.0 with it. Any comparison
+  against that fork must export it, and its fine-grained staging path is otherwise
+  never exercised.
 - BK=2 for the gated MoE tile: it does restore 3 blocks per CU (84 VGPR,
   11776 B LDS against 97 and 22784 at BK=4) but doubles the number of K slabs
   and syncs, and loses 2-7%: pp512 2147 against 2305, pp2048 ub512 1952
