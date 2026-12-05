@@ -16,9 +16,18 @@ Work items after the repack decode/prefill changes.
 | 9B dense IQ4_NL single GPU tg128 | 78.8 t/s |
 | 9B dense Q8 single GPU pp512 / tg128 | 1240 / 58.5 t/s |
 
-Current as of `5047467ef` (ggml-org master `ae6a7ad2c` merged). The 9B rows
-predate the dense tile change; re-measure before comparing them against
-anything.
+Latest re-measure at `f8f054b3d` (ggml-org master `2a8bf0f59` merged, after the
+BIOS P2P fix), same flags, `-r 3`:
+
+| test | result |
+|---|---:|
+| MoE pp512 | 2423 t/s |
+| MoE pp2048 ub 2048 | 2946 t/s |
+| MoE tg128 | 81.9 t/s |
+
+The rows above are from `5047467ef`. The 9B rows predate the dense tile change;
+re-measure before comparing them against anything. P2P did not move these
+numbers, see the Host P2P section.
 
 Commits: `133600a9a`, `d0695b3a1`, `4b281e210`, `931c3bd10`, `3a779a776`,
 `85b110080`, `b77535738`, `e5241bae4`, `1416cfddf`, `5047467ef`.
@@ -499,6 +508,82 @@ same 8x `sdot4`, so none of its advantage is in the dot product.
   not possible. Reverted; the F16 convert path stays.
 - Forcing the VEC kernel for prefill (native q8, no shadow) saves the same
   450 MiB/card but costs 29% at pp2048 and 82% at pp16384.
+- Chasing BIOS NVRAM variables (`IntelSetup`, hidden `Common RefCode
+  Configuration`) with RU.EFI or a variable editor for P2P: the option does not
+  need to be unlocked, the modded BIOS exposes `MMIOHBase` in the menu, and the
+  fix changes no benchmark number. See the Host P2P section.
+
+## Host P2P (solved, no llama.cpp effect yet)
+
+The MI50 pair now has working PCIe P2P. Verified up to a byte-exact GPU-to-GPU
+copy, but it does not change llama.cpp numbers, because the allreduce cost is
+per-call overhead and not the host bounce.
+
+Setup:
+
+- Board is HUANANZHI X99-TF V3.0 (`bios 5.11`, `09/16/2022` from the factory).
+- Flash `SnowMod V3R` from `snow930/SnowMod-X99BIOS`,
+  `Huananzhi-X99-TF-V3.0-ReBAR-Native/`. Write the 8 MB BIOS region only:
+  `flashrom -p internal:laptop=this_is_not_a_laptop -c "MX25L12835F/MX25L12873F"
+  --ifd -i bios -w TFZH_V3R.ROM`. The image must be full-chip sized, so pass the
+  16 MB ROM, not the 8 MB `.bin`.
+- Our descriptor matches the ROM byte for byte. The ME region differs in about
+  3960 bytes of metadata near `0x200C`, which is why the write stays inside the
+  BIOS region. Keep the 16 MB `full_backup.bin`; rollback is the same command
+  with `-w full_backup.bin`.
+- In the BIOS: `Intel platform setup -> Common RefCode Configuration ->
+  MMIOHBase = 1T`. Leave `MMIO High Size` at `256G`; the reference code clamps
+  it to at most 256G at that base anyway.
+
+Why it was broken: the factory default is `MMIOHBase = 56T`, so the GPU BARs sat
+at 56 TiB. gfx906 has a 44-bit peer mask (16 TiB), so `hipDeviceCanAccessPeer`
+returned 0. After the change BAR0 is `0x13000000000` / `0x13800000000`
+(1.19 / 1.22 TiB), and `hipDeviceCanAccessPeer` returns 1 both ways.
+
+Verification: `~/mi50-p2p-check.sh --deep`. All ten gates pass, `rocm-smi
+--showtopoaccess` is True in both directions, and a 64 KiB copy is bit-exact.
+ACS stays enabled and does not block it; the two cards share one root complex.
+
+Effect on the benchmark (`f8f054b3d`): pp512 2423 (was 2378), pp2048 ub2048 2946
+(was 2992), tg128 81.9 (was 82.2). All within run-to-run noise, because RCCL
+keeps using SHM, see below.
+
+### RCCL will not use the new P2P on its own
+
+RCCL 2.30.4 refuses the PCIe P2P transport for this pair. The dumped topology
+(`NCCL_TOPO_DUMP_FILE`) puts both GPUs directly under the `<cpu>` node with no
+link entries, so the path type is "through the host bridge" and its checker
+returns no P2P. The AMD path in RCCL is XGMI-centric (`rcclRomeModel`,
+`find_gpu_hives`, `ncclTopoAddXGMI`), and two PCIe-only GPUs land in separate
+hives.
+
+Knobs that do not help: `NCCL_P2P_LEVEL` at SYS, PHB, PXB and PIX all still log
+`via SHM/direct/direct`; `NCCL_P2P_PXN_LEVEL=SYS`, `NCCL_P2P_USE_CUDA_MEMCPY=1`
+and `NCCL_P2P_DIRECT_DISABLE=1` change nothing. Setting `NCCL_SHM_DISABLE=1`
+falls back to `NET/Socket` (9B tg128 78.0 against 100.8), which proves RCCL has
+no P2P path to fall back to.
+
+Workaround: `NCCL_TOPO_FILE` with a hand-written topology that nests both GPU
+PCI blocks under one `<pci>` node. RCCL then logs `via P2P/direct pointer` with
+`isAllDirectP2p 1`.
+
+| test | SHM | P2P | delta |
+|---|---:|---:|---:|
+| 9B pp512 | 1993 | 2021 | +1.4% |
+| 9B tg128 | 100.8 | 102.2 | +1.4% |
+| 35B pp512 | 2423 | 2465 | +1.7% |
+| 35B pp2048 ub2048 | 2946 | 3021 | +2.5% |
+| 35B tg128 | 81.9 | 82.2 | +0.3% |
+
+PPL is unchanged, so the transport is correct: 9B 3.0894 and 35B 2.7099 in both
+modes, c=64, 8 chunks, corpus pinned at `f5e6915c2`.
+
+The file lies about the link type (it claims one PCI switch, the real path
+crosses two CPU root ports). It works because the peer mapping is real; keep it
+opt-in behind the env var, and keep the busids in mind since they are
+machine-specific. The remaining allreduce cost is still per-call overhead, so
+the internal two-shot path (needs peer VRAM for its mailbox) is the next lever,
+and it stays blocked by its own hang.
 
 ## VRAM notes at 256k context (q8_0 KV, -sm layer)
 
