@@ -399,6 +399,14 @@ static void ggml_cuda_ar_wait_for_compute(
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
+    // The init below switches devices; the caller expects its own device back,
+    // and NCCL was just set up on this thread.
+    int prev_device = 0;
+    if (cudaGetDevice(&prev_device) != cudaSuccess) {
+        prev_device = devices[0];
+        (void) cudaGetLastError();
+    }
+
     if (n_devices != 2) {
         GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
                        "falling back\n", __func__, n_devices);
@@ -536,6 +544,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
 
+    ggml_cuda_set_device(prev_device);
     return p;
 }
 

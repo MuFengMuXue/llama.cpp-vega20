@@ -1448,6 +1448,11 @@ struct ggml_backend_cuda_comm_context {
     // comm_init_rank created this context.
     int                         world_size = 0;
 
+    // Size-dispatch experiment: when non-zero, calls with ne <= this go to the
+    // internal pipeline and the rest to NCCL.  Set by comm_init_nccl when
+    // GGML_CUDA_ALLREDUCE_DISPATCH=1.
+    size_t                      ar_dispatch_max_ne = 0;
+
     // Number of ranks taking part in the reduction. For a communicator from comm_init_rank this is
     // world_size. Otherwise it is the number of backends this process holds. The NCCL reduction
     // uses it to choose the tensor size below which it reduces in F32 rather than converting to
@@ -1615,6 +1620,22 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(
     return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
 }
 
+// Small messages go through the internal pipeline (fewer per-call crashes on
+// the PCIe pair), large ones through NCCL.  Only installed when both paths are
+// up, see comm_init_nccl.
+static bool ggml_backend_cuda_comm_try_allreduce_dispatch(
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    if (comm_ctx->ar_pipeline != nullptr && comm_ctx->ar_dispatch_max_ne > 0) {
+        const int64_t ne = ggml_nelements(tensors[0]);
+        if (ne > 0 && (size_t) ne <= comm_ctx->ar_dispatch_max_ne) {
+            if (ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors)) {
+                return true;
+            }
+        }
+    }
+    return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
+}
+
 static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
         ggml_backend_cuda_comm_context *, struct ggml_tensor **) {
     return false;
@@ -1665,6 +1686,25 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+
+        // Both paths stay up and one is picked per call by size.  On by
+        // default; GGML_CUDA_ALLREDUCE_DISPATCH=0 keeps NCCL only.
+        const char * env_dispatch = getenv("GGML_CUDA_ALLREDUCE_DISPATCH");
+        const bool dispatch_off = env_dispatch != nullptr && env_dispatch[0] == '0';
+        if (!dispatch_off) {
+            ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
+            if (ret->ar_pipeline != nullptr) {
+                const char * env_ne = getenv("GGML_CUDA_ALLREDUCE_MAX_NE");
+                ret->ar_dispatch_max_ne = env_ne != nullptr ? (size_t) strtoull(env_ne, nullptr, 10) : 131072;
+                ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_dispatch;
+                GGML_LOG_INFO("%s: size dispatch on: internal for ne <= %zu, NCCL above\n",
+                              __func__, ret->ar_dispatch_max_ne);
+            } else {
+                (void) cudaGetLastError();
+                GGML_LOG_WARN("%s: size dispatch requested but the internal pipeline failed to start; NCCL only\n",
+                              __func__);
+            }
+        }
         return;
     }
 

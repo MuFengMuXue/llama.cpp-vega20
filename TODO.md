@@ -329,6 +329,29 @@ How mx-llama does the same dispatch without hanging, worth copying:
 
 Upstream is extending this path (PR #32195, 4-way internal allreduce, open).
 
+Solved 2026-12-05: the hang was the current device. `ggml_cuda_ar_pipeline_init`
+switches devices for each rank and returned with `devices[0]` current, so NCCL
+was left talking to the wrong device on that thread. Restoring the caller's
+device at the end of init fixes it; the two paths then coexist and one is picked
+per call.
+
+`GGML_CUDA_ALLREDUCE_DISPATCH=0` keeps NCCL only, `GGML_CUDA_ALLREDUCE_MAX_NE`
+sets the crossover (default 131072 elements, ub 64). On by default.
+
+| config | 35B pp2048 | 35B tg128 | 9B pp512 | 9B tg128 |
+|---|---:|---:|---:|---:|
+| NCCL + P2P only | 3042 | 82.3 | 2021 | 102.2 |
+| internal only | 2528 | 102.1 | - | - |
+| **dispatch** | **3036-3040** | **102.5** (tg256 105.3) | **2065** | **122.9** |
+
+PPL at c=64 is 2.7099, identical to NCCL: those messages are above the gate and
+stay on the NCCL BF16 path, so the F32 accuracy of the internal path only applies
+below 131072 elements, which is decode.
+
+Checks that the dispatch really switches: `MAX_NE=0` (all NCCL) gives tg128 82.19
+and `MAX_NE=1e9` (all internal) gives pp2048 2542, matching each path's solo
+number.
+
 ### 2. Convert the canonical paths to the quantization cache
 
 The repack paths use `ggml_cuda_q8_1_cache_acquire`; the canonical mat-vec and
