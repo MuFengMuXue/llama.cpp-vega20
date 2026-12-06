@@ -4,30 +4,28 @@ Work items after the repack decode/prefill changes.
 
 ## Baseline
 
-2x MI50 (gfx906), Qwen3.6-35B-A3B IQ4_NL, `-sm tensor`, unless noted.
+2x MI50 (gfx906), Qwen3.6-35B-A3B IQ4_NL, `-sm tensor`, q8_0 K/V
+(`-ctk q8_0 -ctv q8_0 -fa 1`) unless noted. Current as of `e36f78a72`
+(ggml-org master `3a86b2df2` merged), `-r 3`:
 
 | test | result |
 |---|---:|
-| MoE pp512 | 2473 t/s |
-| MoE pp2048 ub 512 / 1024 / 2048 | 2207 / 2540 / 3027 t/s |
-| MoE tg128 | 82.0 t/s |
-| 9B dense IQ4_NL TP2 pp512 | 1927 t/s |
-| 9B dense IQ4_NL TP2 tg128 | 100.7 t/s |
-| 9B dense IQ4_NL single GPU tg128 | 78.8 t/s |
-| 9B dense Q8 single GPU pp512 / tg128 | 1240 / 58.5 t/s |
+| MoE pp512 | 2428 t/s |
+| MoE pp2048 ub 512 / 1024 / 2048 | 2184 / 2571 / 2958 t/s |
+| MoE pp4096 ub 4096 | 2811 t/s |
+| MoE tg128 (short context) | 92.6 t/s |
+| MoE tg64 @ 16k / 64k | 86.1 / 77.6 t/s |
+| 9B dense IQ4_NL TP2 pp512 / tg128 | 2001 / 112.8 t/s |
+| 9B dense IQ4_NL TP2 tg64 @ 16k / 64k | 108.0 / 94.9 t/s |
 
-Latest re-measure at `f8f054b3d` (ggml-org master `2a8bf0f59` merged, after the
-BIOS P2P fix), same flags, `-r 3`:
+The depth rows use `-p 0 -n 64 -d <depth>`. All of the above has the BIOS P2P
+fix, the size-dispatched allreduce and the GCN split-KV decode kernel enabled.
 
-| test | result |
-|---|---:|
-| MoE pp512 | 2423 t/s |
-| MoE pp2048 ub 2048 | 2946 t/s |
-| MoE tg128 | 81.9 t/s |
-
-The rows above are from `5047467ef`. The 9B rows predate the dense tile change;
-re-measure before comparing them against anything. P2P did not move these
-numbers, see the Host P2P section.
+Rows measured before 2026-12-06 used f16 KV and are not comparable: pp512 2473,
+pp2048 ub 512/1024/2048 2207/2540/3027, tg128 82.0, from `5047467ef`. Going to
+q8_0 KV costs about 2.5% of prefill and 10% of short-context decode, and returns
++38% decode at 64k once the split-KV kernel reads it natively. The 9B single GPU
+and 9B Q8 rows that used to live here are stale; re-measure before quoting.
 
 Commits: `133600a9a`, `d0695b3a1`, `4b281e210`, `931c3bd10`, `3a779a776`,
 `85b110080`, `b77535738`, `e5241bae4`, `1416cfddf`, `5047467ef`.
