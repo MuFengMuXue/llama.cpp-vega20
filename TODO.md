@@ -94,7 +94,41 @@ Run these; a deviation in any of them is the signal for one of the above.
 A cheap extra assert: if no tensor ends up in a repack buffer type after model
 load, the buft selection was disturbed.
 
+Test convention from 2026-12-06: decode and prefill numbers use
+`-ctk q8_0 -ctv q8_0 -fa 1`, which is what the machine actually serves. The
+older rows above are f16 KV and are not comparable.
+
 ## Done
+
+### gfx906 split-KV decode kernel (port of upstream PR #33449)
+
+Upstream rejected it on maintenance grounds ("not willing to review and maintain
+a new kernel like this"), not on correctness. Ported as
+`ggml/src/ggml-cuda/fattn-gcn-dec.cu` plus an 8 line hook in `fattn.cu`; the
+patch applied to this tree unchanged.
+
+D=256, GQA ratio 4/6/8, q8_0 K with q8_0 or q4_0 V, nq 1..16. Split-KV over the
+cache with an LSE combine, reads the quantized KV directly (no F16 shadow for
+these ops), 128 VGPR, ~26.4 KiB LDS. `GGML_CUDA_GCN_FA_DEC=0` disables it.
+
+| test (q8_0 KV, TP2) | off | on | delta |
+|---|---:|---:|---:|
+| 9B tg64 @ 16k | 99.0 | 108.0 | +9.0% |
+| 9B tg64 @ 64k | 70.4 | 94.9 | +34.8% |
+| 35B tg64 @ 16k | 83.1 | 86.1 | +3.6% |
+| 35B tg64 @ 64k | 56.1 | 77.6 | +38.3% |
+
+`test-backend-ops -o FLASH_ATTN_EXT -p "hsk=256.*type_K=q8_0"` passes 15/15.
+PPL at c=16 is 8.1831 both ways, so quantizing Q to int8 inside the kernel does
+not move the number at that size.
+
+It does not save VRAM for us: the F16 KV shadow it skips is allocated for
+prefill ops (nq > 16 still takes the tile path), and the compute buffer is sized
+by the largest graph, so the ~468 MiB/card at 256k stays. The PR's 2.15 GiB
+claim reflects a decode-only graph.
+
+Still unverified: the nq > 1 (speculative verify) path, and long-form greedy
+text compared against the off path.
 
 ### Activation quantization cache (prefill and decode)
 
