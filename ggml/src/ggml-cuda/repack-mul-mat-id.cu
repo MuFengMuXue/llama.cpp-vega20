@@ -43,7 +43,7 @@ static void repack_gemm_launch_t(cudaStream_t stream,
         const int32_t * expert_bounds, const int32_t * tile_off,
         const repack_tile_meta * tile_meta,
         const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
-        const int64_t max_tiles, const ggml_glu_op glu_op) {
+        const int64_t max_tiles, const ggml_glu_op glu_op, const float * w_scale) {
     const dim3 grid((unsigned) ((ne1 + MMQ_RP_Q8_BM - 1) / MMQ_RP_Q8_BM), (unsigned) max_tiles, 1);
     const dim3 block(CW, NRL, 1);
     if constexpr (CW < 64) {
@@ -54,13 +54,13 @@ static void repack_gemm_launch_t(cudaStream_t stream,
         } else {
             mmq_gemm_repacked_narrow<HAS_IDS, CW, TN, NRL, WT><<<grid, block, 0, stream>>>(
                 w, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta,
-                n_expert, expert_stride, dst_s1);
+                n_expert, expert_stride, dst_s1, w_scale);
         }
     } else {
         static_assert(!HAS_GATE, "the wide tile has no fused epilogue");
         mmq_gemm_repacked<HAS_IDS, TN, NRL, WT><<<grid, block, 0, stream>>>(
             w, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta,
-            n_expert, expert_stride, dst_s1);
+            n_expert, expert_stride, dst_s1, w_scale);
     }
 }
 
@@ -72,24 +72,27 @@ static void repack_gemm_launch(const ggml_type type, cudaStream_t stream,
         const int32_t * expert_bounds, const int32_t * tile_off,
         const repack_tile_meta * tile_meta,
         const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
-        const int64_t max_tiles, const ggml_glu_op glu_op = GGML_GLU_OP_REGLU) {
+        const int64_t max_tiles, const ggml_glu_op glu_op = GGML_GLU_OP_REGLU,
+        const float * w_scale = nullptr) {
     switch (type) {
         case GGML_TYPE_Q8_0:
             repack_gemm_launch_t<HAS_IDS, CW, TN, NRL, HAS_GATE, GGML_TYPE_Q8_0>(stream, w, w_gate, xq, y, ne0, ne1, n_tok,
-                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op);
+                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op, w_scale);
             break;
         case GGML_TYPE_Q4_0:
             repack_gemm_launch_t<HAS_IDS, CW, TN, NRL, HAS_GATE, GGML_TYPE_Q4_0>(stream, w, w_gate, xq, y, ne0, ne1, n_tok,
-                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op);
+                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op, w_scale);
             break;
         default:
             repack_gemm_launch_t<HAS_IDS, CW, TN, NRL, HAS_GATE, GGML_TYPE_IQ4_NL>(stream, w, w_gate, xq, y, ne0, ne1, n_tok,
-                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op);
+                ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, max_tiles, glu_op, w_scale);
             break;
     }
 }
 
-static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
+// Returns true when the per-tensor weight scale was applied by the kernel, in
+// which case the caller must not run the generic mul_mat_scale_id pass.
+static bool mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst, const ggml_tensor * gate, ggml_glu_op glu_op) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
@@ -177,7 +180,7 @@ static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
                     expert_stride, (uint32_t) x_stride, dst_s1, n_assign, stream);
             }
         }
-        return;
+        return false;
     }
 
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_assign);
@@ -218,6 +221,17 @@ static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
     ggml_cuda_pool_alloc<repack_tile_meta> tile_meta(ctx.pool(), max_tiles);
     repack_tile_off<BN><<<1, 1, 0, stream>>>(expert_bounds.get(), tile_off.get(), tile_meta.get(), ne02);
 
+    // A per-expert scalar scale (ne == n_expert) folds into the epilogue. Any
+    // other shape (per-channel, per-tensor for the fused path) keeps the
+    // generic pass.
+    static const bool fold_off = getenv("GGML_CUDA_REPACK_NO_SCALE_FOLD") != nullptr;
+    const ggml_tensor * w_scale_t = (gate == nullptr && !fold_off) ? ggml_get_src_scale(dst, 0) : nullptr;
+    const float * w_scale = nullptr;
+    if (w_scale_t != nullptr && w_scale_t->type == GGML_TYPE_F32 && ggml_is_contiguous(w_scale_t) &&
+            ggml_nelements(w_scale_t) == ne02) {
+        w_scale = (const float *) w_scale_t->data;
+    }
+
     switch (src0->type) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
@@ -225,7 +239,8 @@ static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
             if (gate == nullptr) {
                 repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2>(src0->type, stream, w, nullptr, xq, dst_d,
                     (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
-                    expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles);
+                    expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles,
+                    GGML_GLU_OP_REGLU, w_scale);
             } else {
                 repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2, true>(src0->type, stream, w, w_gate, xq, dst_d,
                     (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
@@ -235,12 +250,13 @@ static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
         default:
             GGML_ABORT("unsupported repack type");
     }
+    return w_scale != nullptr;
 }
 
-void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
+bool ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
-    mul_mat_id_repacked_impl(ctx, src0, src1, ids, dst, nullptr, GGML_GLU_OP_REGLU);
+    return mul_mat_id_repacked_impl(ctx, src0, src1, ids, dst, nullptr, GGML_GLU_OP_REGLU);
 }
 
 void ggml_cuda_mul_mat_id_repacked_fused(ggml_backend_cuda_context & ctx,

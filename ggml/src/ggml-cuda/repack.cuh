@@ -38,7 +38,7 @@ inline void ggml_cuda_mul_mat_repacked(
     GGML_ABORT("repacked weights are unavailable on MUSA");
 }
 
-inline void ggml_cuda_mul_mat_id_repacked(
+inline bool ggml_cuda_mul_mat_id_repacked(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
     GGML_ABORT("repacked weights are unavailable on MUSA");
 }
@@ -87,7 +87,8 @@ bool ggml_cuda_repack_try_release_scratch(int device);
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
+// Returns true when the per-expert weight scale was folded into the epilogue.
+bool ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
     ggml_tensor * dst);
 

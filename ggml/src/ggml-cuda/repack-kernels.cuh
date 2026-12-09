@@ -526,21 +526,25 @@ static __device__ void mmq_gemm_repacked_impl(
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
         const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
-        const ggml_glu_op glu_op) {
+        const ggml_glu_op glu_op, const float * __restrict__ w_scale) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
+    // per-expert scale the caller could not fold into the weights; applying it
+    // here saves the separate mul_mat_scale_id pass over the output
+    float wscale = 1.0f;
     const int t  = threadIdx.x + threadIdx.y * blockDim.x;
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const uint32_t row0 = blockIdx.x * MMQ_RP_Q8_BM;
     constexpr uint32_t BN = CW * TN_;
     uint32_t tok0 = blockIdx.y * BN;
-    uint32_t a_base = 0, a_end = 0;
+    uint32_t a_base = 0, a_end = 0, e_cur = 0;
     if constexpr (HAS_IDS) {
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
         const repack_tile_meta meta = tile_meta[blockIdx.y];
         const uint32_t e = meta.expert;
+        e_cur = e;
         a_base = meta.a_base;
         a_end  = (uint32_t) expert_bounds[e + 1];
         wbase += e * expert_stride;
@@ -550,6 +554,10 @@ static __device__ void mmq_gemm_repacked_impl(
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride);
+    }
+
+    if (w_scale != nullptr) {
+        wscale = w_scale[e_cur];
     }
 
     const uint32_t n_sub = ne0 >> 5;
@@ -1055,7 +1063,8 @@ static __device__ void mmq_gemm_repacked_impl(
                               rp_mmv_fusion_epilogue(acc[g + 2][n], acc_g[g + 2][n], nullptr, nullptr, 0u, glu_op, true),
                               rp_mmv_fusion_epilogue(acc[g + 3][n], acc_g[g + 3][n], nullptr, nullptr, 0u, glu_op, true) };
                     } else {
-                        v = { acc[g + 0][n], acc[g + 1][n], acc[g + 2][n], acc[g + 3][n] };
+                        v = { acc[g + 0][n] * wscale, acc[g + 1][n] * wscale,
+                              acc[g + 2][n] * wscale, acc[g + 3][n] * wscale };
                     }
                     *reinterpret_cast<float4 *>(dst + g) = v;
                 } else {
@@ -1064,7 +1073,7 @@ static __device__ void mmq_gemm_repacked_impl(
                         if constexpr (HAS_GATE) {
                             dst[r] = rp_mmv_fusion_epilogue(acc[r][n], acc_g[r][n], nullptr, nullptr, 0u, glu_op, true);
                         } else {
-                            dst[r] = acc[r][n];
+                            dst[r] = acc[r][n] * wscale;
                         }
                     }
                 }
@@ -1086,11 +1095,12 @@ static __global__ void __launch_bounds__(64 * NRL, 2) mmq_gemm_repacked(
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
-        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const float * __restrict__ w_scale = nullptr) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     mmq_gemm_repacked_impl<WT, HAS_IDS, 64, TN_, NRL>(
         wbase, nullptr, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
-        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, GGML_GLU_OP_REGLU);
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, GGML_GLU_OP_REGLU, w_scale);
 #else
     GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
     NO_DEVICE_CODE;
@@ -1429,11 +1439,12 @@ static __global__ void __launch_bounds__(CW * NRL, 3) mmq_gemm_repacked_narrow(
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
-        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const float * __restrict__ w_scale = nullptr) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     mmq_gemm_repacked_impl<WT, HAS_IDS, CW, TN_, NRL>(
         wbase, nullptr, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
-        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, GGML_GLU_OP_REGLU);
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, GGML_GLU_OP_REGLU, w_scale);
 #else
     GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
     NO_DEVICE_CODE;
@@ -1458,7 +1469,7 @@ static __global__ void __launch_bounds__(CW * NRL, 2) mmq_gemm_repacked_narrow_g
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     mmq_gemm_repacked_impl<WT, HAS_IDS, CW, TN_, NRL, true>(
         wbase, wbase_gate, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
-        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, glu_op);
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, glu_op, nullptr);
 #else
     GGML_UNUSED_VARS(wbase, wbase_gate, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, glu_op);
     NO_DEVICE_CODE;

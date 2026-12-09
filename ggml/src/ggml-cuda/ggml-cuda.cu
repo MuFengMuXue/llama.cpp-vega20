@@ -2452,8 +2452,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_repack_mul_mat_should_fire(src0)) {
-        ggml_cuda_mul_mat_id_repacked(ctx, src0, src1, ids, dst);
-        return false;
+        return ggml_cuda_mul_mat_id_repacked(ctx, src0, src1, ids, dst);
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS
