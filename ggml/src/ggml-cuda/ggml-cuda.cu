@@ -4307,8 +4307,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         if (!ggml_backend_buft_is_cuda_repack(op->src[i]->buffer->buft)) {
             continue;
         }
+        // A two-plane weight is opaque and may only be src0. Companions that
+        // share the buffer, such as a per-tensor F32 scale, stay readable.
         if (i != 0) {
-            return false;
+            switch (op->src[i]->type) {
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_IQ4_NL:
+                    return false;
+                default:
+                    continue;
+            }
         }
         const bool ok_mm   = op->op == GGML_OP_MUL_MAT    && ggml_n_dims(op->src[0]) == 2;
         const bool ok_mmid = op->op == GGML_OP_MUL_MAT_ID && ggml_n_dims(op->src[0]) == 3 &&

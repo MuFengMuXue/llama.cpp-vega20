@@ -15,6 +15,9 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
     if ((ggml_n_dims(t) != 2 && ggml_n_dims(t) != 3) || !ggml_is_contiguous(t)) {
         return false;
     }
+    // Embedding tables are read with GET_ROWS, which cannot read the two-plane
+    // layout (the buffer has no get_tensor), and they are never a MUL_MAT src0.
+    if (strstr(t->name, "embd") != nullptr) return false;
     switch (t->type) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:

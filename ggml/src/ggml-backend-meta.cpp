@@ -169,8 +169,18 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
         ggml_backend_buffer_type_t w_buft = ggml_backend_buffer_get_type(w->buffer);
         if (!ggml_backend_buft_is_meta(w_buft) || !ggml_backend_meta_buft_is_repack(w_buft)) continue;
 
-        // a repacked weight can only be consumed as src0
-        if (i != 0) return false;
+        // A two-plane weight is opaque and may only be src0. Companions that
+        // share the buffer, such as a per-tensor F32 scale, stay readable.
+        if (i != 0) {
+            switch (w->type) {
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_IQ4_NL:
+                    return false;
+                default:
+                    continue;
+            }
+        }
         const bool ok_mm   = op->op == GGML_OP_MUL_MAT    && ggml_n_dims(w) == 2;
         const bool ok_mmid = op->op == GGML_OP_MUL_MAT_ID && ggml_n_dims(w) == 3 &&
                              op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32;
