@@ -188,7 +188,8 @@ static void mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), (size_t) n_assign + ne02);
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,
         ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        ne02, n_tokens, n_expert_used, nchannels_y, /*tile_width =*/ 1 << 20, si1, sis1, false, stream);
+        ne02, n_tokens, n_expert_used, nchannels_y, /*tile_width =*/ 1 << 20, si1, sis1, false,
+        (float *) dst->data, (int) dst->ne[0], dst->nb[1], dst->nb[2], stream);
     repack_expert_bounds<<<1, 256, ne02 * (int) sizeof(int), stream>>>(
         (const int32_t *) ids->data, expert_bounds.get(), ne02, n_tokens, n_expert_used, si1);
     CUDA_CHECK(cudaGetLastError());
