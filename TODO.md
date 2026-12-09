@@ -421,33 +421,64 @@ wider tile is not worth chasing. What is left:
 - `mul_mat_vec_f` (F32 router) 0.62 ms/token + `topk_moe` 0.47 ms/token.
 - Consider a fused router + sigmoid/scale + topk kernel in `topk-moe.cu`.
 
+### 5. The q8_1 cache misses on every decode matvec
+
+Decode profile of the 35B (q8_0 KV, TP2, `-p 8 -n 64 -r 1`, rocprofv3
+`--kernel-trace`, 67 t/s while profiled):
+
+| calls/token | share | kernel |
+|---:|---:|---|
+| 469 | 19.2% | `mul_mat_vec_q8_0_repacked` (dense Q8 matvec) |
+| 167 | 10.6% | `ggml_cuda_ar_kernel` (internal allreduce) |
+| 504 | 6.9% | **`quantize_q8_1`** |
+| 20 | 7.4% | `flash_attn_ext_vec` |
+| 167 | 8.0% | `mul_mat_vec_repacked_ids` (MoE matvec) |
+| 84 | 4.2% | `topk_moe` |
+| 163 | 4.7% | `mul_mat_vec_f` (F32) |
+| 84 | 2.6% | `rms_norm` |
+| 240 once | 8.9% | `repack_iq4nl_kernel` (load time, not decode) |
+
+`quantize_q8_1` runs 504 times per token, so the cache in `ggml-cuda.cu`
+(`GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES = 2`, reset per graph evaluation) is missing
+almost every time. One layer's activation feeds about a dozen matvecs, so with a
+working cache this should be 40 to 80 calls per token, not 504.
+
+Do: hold one entry per (layer, activation) instead of two global slots. The
+pointer, ne and strides are already part of the match, so the entries only need
+to survive until the next layer starts; a ring of ~16 is enough and costs a few
+hundred KB. Expect 5 to 7% of decode.
+
+The rest of the 10.75 ms/token (93 t/s) is per-call overhead: about 1300 kernel
+launches per token across the rows above. Removing allreduce entirely would buy
+10%, so the lever is fewer and larger kernels, not a faster collective.
+
 ## P1
 
-### 5. Fuse MoE down with the weighted reduction
+### 6. Fuse MoE down with the weighted reduction
 
 The combine path still runs binbcast mul/add and a separate activation pass. Fuse
 the down GEMM epilogue with the per-expert weighted sum and residual. Note
 `concat_non_cont` (7.2% of prefill, 1.7 ms per call, 120 calls) belongs to the
 attention/GDN group, not to this combine path, so it is a separate item.
 
-### 6. Validate single-GPU / non-TP MoE
+### 7. Validate single-GPU / non-TP MoE
 
 Whole repacked gate/up now go through the repack fused branches, but the 20 GB
 model does not fit a 16 GB card. Test with a sliced MoE model: text and PPL
 against canonical.
 
-### 7. `repack_expert_bounds` LDS limit
+### 8. `repack_expert_bounds` LDS limit
 
 Dynamic LDS is `n_expert * 4` bytes; more than 16384 experts exceeds the 64 KB
 budget. Add a fallback if a model ever needs it.
 
-### 8. GCN `kv_rows` (optional, multi-sequence long context only)
+### 9. GCN `kv_rows` (optional, multi-sequence long context only)
 
 `ggml_flash_attn_ext_rows` is enabled only for NVIDIA Turing+ MMA
 (`fattn.cu:685`). A GCN gather kernel would help multi-slot long-context decode.
 No benefit for a single stream.
 
-### 9. IQ4_XS repack kernel
+### 10. IQ4_XS repack kernel
 
 Extend the repack path to native `GGML_TYPE_IQ4_XS` (4.25 bpw). Used by Unsloth
 UD dynamic mixes; those tensors currently stay canonical and miss the whole
@@ -503,7 +534,7 @@ affected tensors; prefill around IQ4_NL (same codebook LUT). Effort about
 Reference: `~/Projects/reinstinct/MANUAL.md` (quant table) and
 `kernels/matvec_iq4xs_repacked.cpp`, `kernels/mmq_gemm_iq4xs_repacked.cpp`.
 
-### 10. Row-split up/gate fusion (from gfx906-quartz)
+### 11. Row-split up/gate fusion (from gfx906-quartz)
 
 `iacopPBK/gfx906-quartz` fuses gate and up in one GEMM block by splitting the row
 tile: 32 rows come from the gate matrix and 32 from the up matrix, each thread
@@ -528,7 +559,7 @@ pay (activation reads) is the cheap one here: the GEMM is compute bound and the
 up/gate fusion's whole traffic win was 1.3% end to end. Expected +1-2% on
 prefill, and it removes the 97 VGPR / occupancy 2 corner rather than adding one.
 
-### 11. Group blocks for L2 reuse
+### 12. Group blocks for L2 reuse
 
 The same GEMM launches blocks in a grouped order, so the blocks in flight share
 both weight rows and activation tiles in L2 instead of walking the grid in
@@ -536,7 +567,7 @@ both weight rows and activation tiles in L2 instead of walking the grid in
 applies to the dense GEMM and to both MoE GEMMs. Untried here, so no expected
 number.
 
-### 12. Keep activations int8 between GEMMs
+### 13. Keep activations int8 between GEMMs
 
 quartz quantizes the epilogue of the up/gate GEMM straight into int8 plus scales
 and hands that to the down projection, so the activation never returns to f32
