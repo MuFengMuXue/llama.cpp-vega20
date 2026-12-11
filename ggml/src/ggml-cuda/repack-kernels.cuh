@@ -621,12 +621,13 @@ static __device__ void mmq_gemm_repacked_impl(
     }
     // Whole BM x BN x MMQ_RP_Q8_BK tile in-bounds -> use the unchecked loads below.
     const bool full_m = row0 + MMQ_RP_Q8_BM <= ne1;
-    bool full_n;
+    uint32_t n_cols_valid;
     if constexpr (HAS_IDS) {
-        full_n = a_base + BN <= a_end;
+        n_cols_valid = min(BN, a_end - a_base);
     } else {
-        full_n = tok0 + BN <= n_tok;
+        n_cols_valid = min(BN, n_tok - tok0);
     }
+    const bool full_n = n_cols_valid == BN;
     const uint32_t n_main = n_sub & ~(MMQ_RP_Q8_BK - 1u);
     const bool full_k = n_main == n_sub;
     const bool full_tile = full_m && full_n && full_k &&
@@ -860,6 +861,11 @@ static __device__ void mmq_gemm_repacked_impl(
             int   xq32[TN_][8];
 #pragma unroll
             for (int n = 0; n < TN_; n++) {
+                if constexpr (TN_ > 1) {
+                    if ((uint32_t) (n * CW) >= n_cols_valid) {
+                        break;
+                    }
+                }
                 const int xcol = sxc0 + n * CW;
                 const uint4 q0 = sXq[xcol].q[kk][0];
                 const uint4 q1 = sXq[xcol].q[kk][1];
@@ -910,6 +916,11 @@ static __device__ void mmq_gemm_repacked_impl(
 
 #pragma unroll
                     for (int n = 0; n < TN_; n++) {
+                        if constexpr (TN_ > 1) {
+                            if ((uint32_t) (n * CW) >= n_cols_valid) {
+                                break;
+                            }
+                        }
                         int idot = 0;
                         idot = ggml_cuda_dp4a((int) wlo_c.x, xq32[n][0], idot);
                         idot = ggml_cuda_dp4a((int) whi_c.x, xq32[n][4], idot);
@@ -959,6 +970,11 @@ static __device__ void mmq_gemm_repacked_impl(
 
 #pragma unroll
                         for (int n = 0; n < TN_; n++) {
+                            if constexpr (TN_ > 1) {
+                                if ((uint32_t) (n * CW) >= n_cols_valid) {
+                                    break;
+                                }
+                            }
                             int idot = 0;
                             idot = ggml_cuda_dp4a((int) wlo_c.x, xq32[n][0], idot);
                             idot = ggml_cuda_dp4a((int) whi_c.x, xq32[n][4], idot);
@@ -1107,7 +1123,8 @@ static __global__ void __launch_bounds__(64 * NRL, 2) mmq_gemm_repacked(
 #endif
 }
 
-// Launch wrapper: 32-wide waves, tuned for small batches.
+// Launch wrapper: 32-wide lanes. The MoE GEMM runs it with two columns per
+// thread at BN 64 and occupancy 2; the single-column instantiations keep 3.
 // Narrow-batch mat-vec: NCOLS tokens per weight pass. A 2-8 token batch (a
 // speculative verify step, a tiny ubatch) is too narrow for the tiled GEMM,
 // which computes a full 32-wide tile whatever the batch is - measured 274 us
@@ -1428,11 +1445,12 @@ static __global__ void mul_mat_vec_repacked_id1_fused(
 #endif
 }
 
-// Narrow MoE tile. CW is the token-tile lane width and BN = CW * TN_; the tile
-// should cover the average expert load so the columns and the weight stream are
-// not wasted (reinstinct picks 16 for Qwen's 256-expert layers).
+// MoE tile. CW is the token-tile lane width and BN = CW * TN_ is one tile per
+// expert (or per ceil(rows/BN) rows). BN 64 with TN 2 is the host default: at
+// ub 2048 an expert holds 64 assignments and one tile replaces the two a
+// 32-wide tile needs. The K loop skips column groups past the row count.
 template <bool HAS_IDS, int CW, int TN_, int NRL, ggml_type WT = GGML_TYPE_Q8_0>
-static __global__ void __launch_bounds__(CW * NRL, 3) mmq_gemm_repacked_narrow(
+static __global__ void __launch_bounds__(CW * NRL, (TN_ > 1 ? 2 : 3)) mmq_gemm_repacked_narrow(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
         const uint32_t n_tok,

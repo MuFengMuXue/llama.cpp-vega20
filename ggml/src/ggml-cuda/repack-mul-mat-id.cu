@@ -205,21 +205,24 @@ static bool mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
         s11, s11 * n_cols, s11 * n_cols, n_cols, 1, 1,
         (size_t) n_cols * n_groups, xq_buf, stream);
 
-    // Tile width follows the average expert load: a narrow tile at P=512
-    // (n_expert_used * n_tokens / n_expert ~= 16) does not spend half its MACs on
-    // empty columns, a wider one at long prompts does not read the expert weights twice.
-    // Fixed 32-wide tile. Measured on Qwen3.6-35B-A3B IQ4_NL, 2x MI50,
-    // -sm tensor: pp at ub 2048 2854 t/s and at pp4096 2749, against 2578 and
-    // 2480 for a 64-wide tile and 2522 for 128 at pp4096. The load-based
-    // 32/64/128 selection this replaces was only ever exercised at ub 512
-    // (avg 16 -> 32); its 64-wide instantiation is the narrow CW=32/TN=2 tile,
-    // which is 2.5x slower than 32 at ub 2048.
-    constexpr int BN = 32;
+    // A 64-wide tile gives each thread two columns per weight fetch. At ub 2048
+    // an expert holds 64 assignments, so it runs one tile instead of the two a
+    // 32-wide tile needs, and the columns past the expert's assignment count are
+    // skipped. GGML_RP_MOE_BN and GGML_RP_MOE_BN_GATE force 32 for A/B.
+    int BN = 64;
+    const char * e = getenv(gate != nullptr ? "GGML_RP_MOE_BN_GATE" : "GGML_RP_MOE_BN");
+    if (e != nullptr && atoi(e) == 32) {
+        BN = 32;
+    }
 
     const int64_t max_tiles = n_assign / BN + ne02;
     ggml_cuda_pool_alloc<int32_t>          tile_off (ctx.pool(), ne02 + 1);
     ggml_cuda_pool_alloc<repack_tile_meta> tile_meta(ctx.pool(), max_tiles);
-    repack_tile_off<BN><<<1, 1, 0, stream>>>(expert_bounds.get(), tile_off.get(), tile_meta.get(), ne02);
+    if (BN == 64) {
+        repack_tile_off<64><<<1, 1, 0, stream>>>(expert_bounds.get(), tile_off.get(), tile_meta.get(), ne02);
+    } else {
+        repack_tile_off<32><<<1, 1, 0, stream>>>(expert_bounds.get(), tile_off.get(), tile_meta.get(), ne02);
+    }
 
     // A per-expert scalar scale (ne == n_expert) folds into the epilogue. Any
     // other shape (per-channel, per-tensor for the fused path) keeps the
@@ -237,14 +240,27 @@ static bool mul_mat_id_repacked_impl(ggml_backend_cuda_context & ctx,
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL: {
             if (gate == nullptr) {
-                repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2>(src0->type, stream, w, nullptr, xq, dst_d,
-                    (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
-                    expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles,
-                    GGML_GLU_OP_REGLU, w_scale);
+                if (BN == 64) {
+                    repack_gemm_launch<true, 32, 2, MMQ_RP_Q8_NROW_LANES * 2>(src0->type, stream, w, nullptr, xq, dst_d,
+                        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
+                        expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles,
+                        GGML_GLU_OP_REGLU, w_scale);
+                } else {
+                    repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2>(src0->type, stream, w, nullptr, xq, dst_d,
+                        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
+                        expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles,
+                        GGML_GLU_OP_REGLU, w_scale);
+                }
             } else {
-                repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2, true>(src0->type, stream, w, w_gate, xq, dst_d,
-                    (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
-                    expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles, glu_op);
+                if (BN == 64) {
+                    repack_gemm_launch<true, 32, 2, MMQ_RP_Q8_NROW_LANES * 2, true>(src0->type, stream, w, w_gate, xq, dst_d,
+                        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
+                        expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles, glu_op);
+                } else {
+                    repack_gemm_launch<true, 32, 1, MMQ_RP_Q8_NROW_LANES * 2, true>(src0->type, stream, w, w_gate, xq, dst_d,
+                        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, ids_src1.get(), ids_dst.get(),
+                        expert_bounds.get(), tile_off.get(), tile_meta.get(), (uint32_t) ne02, expert_stride, dst_s1, max_tiles, glu_op);
+                }
             }
         } break;
         default:
